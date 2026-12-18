@@ -1,0 +1,84 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>随声 · 无线麦克风</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101618;color:#edf7f6;font:16px/1.65 system-ui;display:grid;min-height:100svh;place-items:center}main{width:min(460px,94vw);padding:24px}header{font-weight:750;letter-spacing:2px;color:#80edc3}small,p,details{color:#a7babc;font-size:14px}h1{font-size:27px;margin:22px 0 12px}button,select{padding:14px;border:0;border-radius:14px;background:#263437;color:inherit;font:inherit;width:100%;cursor:pointer}button{font-weight:700;margin:8px 0}button.primary{background:#80edc3;color:#103328}button:disabled{opacity:.5}input{accent-color:#80edc3}section{background:#1a2427;padding:20px;border-radius:22px;margin:18px 0}label{display:flex;justify-content:space-between;align-items:center}progress{appearance:none;border:none;width:100%;height:10px;margin:14px 0;border-radius:8px;overflow:hidden}progress::-webkit-progress-bar{background:#314143}progress::-webkit-progress-value{background:#80edc3}details{word-break:break-all;margin:10px 0}summary{cursor:pointer}img{display:block;width:220px;margin:20px auto;border-radius:16px}b{color:#80edc3}
+</style><main><header>▂ ▅ ▇ ▃　随声</header><h1 id="info">手机麦克风</h1><small>连接期间请保持页面在前台，避免锁屏。</small>
+<section><label>输入电平 <b id="percent">100%</b></label><progress id="level" max="100" value="0"></progress>
+<input id="gain" style="width:100%" type="range" min="0" max="200" value="100">
+<label style="margin-top:16px">浏览器降噪<input type="checkbox" id="noise" checked></label><small id="effect">减弱持续背景声。轻声说话被截断时可尝试关闭。</small></section>
+<button class="primary" id="start">开始传音</button><button hidden id="end">断开连接</button>
+<small id="stats"></small><p id="note">点击开始后，请允许浏览器使用麦克风。</p></main>
+<script>
+const el=id=>document.getElementById(id), start=el('start'),end=el('end'),noise=el('noise'),gain=el('gain'),info=el('info'),note=el('note')
+let ctx,stream,ws,processor,lock,muted=false,live=false
+gain.oninput=()=>{el('percent').textContent=gain.value+'%';ws?.postMessage({gain:gain.value/100})}
+const effect=el('effect')
+try{noise.checked=localStorage.getItem('noise')!=='off'}catch{}
+function constraints(){
+ return {channelCount:1,noiseSuppression:noise.checked,echoCancellation:true,autoGainControl:false}
+}
+function showNoise(track){
+ const actual=track.getSettings?.().noiseSuppression
+ effect.textContent=actual===undefined?'浏览器未报告降噪状态，无法核实效果。':actual===noise.checked?'浏览器降噪已'+(actual?'开启':'关闭'):'浏览器未按要求切换，实际降噪仍为'+(actual?'开启':'关闭')+'。'
+}
+noise.onchange=async()=>{
+ try{localStorage.setItem('noise',noise.checked?'on':'off')}catch{}
+ const track=stream?.getAudioTracks()[0]
+ if(!track||!live){effect.textContent='下次开始传音时将请求'+(noise.checked?'开启':'关闭')+'降噪。';return}
+ noise.disabled=true
+ try{
+  await track.applyConstraints(constraints())
+  if(track===stream?.getAudioTracks()[0])showNoise(track)
+ }catch{effect.textContent='浏览器无法实时切换。请断开后重新开始传音。'}
+ finally{noise.disabled=false}
+}
+function stop(reason){
+ live=false;muted=false
+ if(ws){ws.terminate();ws=null}
+ if(processor){if(processor.port)processor.port.onmessage=null;else processor.onaudioprocess=null;processor.disconnect();processor=null}
+ stream?.getTracks().forEach(t=>t.stop());stream=null;ctx?.close();ctx=null;lock?.release();lock=null
+ start.disabled=noise.disabled=false;start.textContent='开始传音';end.hidden=true;info.textContent='未连接';note.textContent=reason;el('level').value=0
+}
+end.onclick=()=>stop('已停止使用麦克风。')
+window.onpagehide=end.onclick
+start.onclick=async()=>{
+ if(live){
+ muted=!muted;processor?.port?.postMessage('reset');stream.getAudioTracks()[0].enabled=!muted;ws.postMessage({muted})
+ info.textContent=muted?'已静音':'正在传音';start.textContent=muted?'恢复传音':'静音';el('level').value=0;return
+ }
+ if(!navigator.mediaDevices?.getUserMedia)return stop('浏览器未开放麦克风，请用系统浏览器打开并检查 HTTPS 证书。')
+ start.disabled=noise.disabled=true;info.textContent='正在连接…'
+ try{
+ ctx=new (window.AudioContext||window.webkitAudioContext)();await ctx.resume()
+ stream=await navigator.mediaDevices.getUserMedia({audio:constraints()})
+ stream.getAudioTracks()[0].onended=()=>stop('麦克风被占用或权限已关闭。')
+ const socket=ws=new Worker('/sender.js')
+ socket.onerror=()=>{if(ws===socket)stop('浏览器无法启动发送线程，请重新扫码或更换系统浏览器。')}
+ socket.postMessage({url:'wss://'+location.host+'/audio',key:location.hash.slice(1),rate:ctx.sampleRate,gain:gain.value/100})
+ socket.onmessage=async ({data:d})=>{
+ if(socket!==ws)return
+ if('peak' in d){
+  if(!muted)el('level').value=d.peak/100
+  el('stats').textContent=(processor?.port?'独立音频线程':'兼容模式')+' · 已发送 '+d.seq+' 帧'
+  return
+ }
+ if(d.reply!=='ok')return stop(d.reply)
+ const src=ctx.createMediaStreamSource(stream)
+ try{
+  await ctx.audioWorklet.addModule('/capture.js')
+  if(ws!==socket)return
+  processor=new AudioWorkletNode(ctx,'capture')
+  const channel=new MessageChannel()
+  socket.postMessage({port:channel.port1},[channel.port1])
+  processor.port.postMessage({port:channel.port2},[channel.port2])
+ }catch{
+  if(ws!==socket)return
+  processor=ctx.createScriptProcessor(1024,1,1)
+  processor.onaudioprocess=ev=>{if(!muted)socket.postMessage({samples:ev.inputBuffer.getChannelData(0)})}
+ }
+ showNoise(stream.getAudioTracks()[0]);noise.disabled=false;live=true;start.disabled=end.hidden=false;start.textContent='静音';info.textContent='正在传音';note.textContent='移动滑块可调整音量。传音中可切换降噪。'
+ src.connect(processor);processor.connect(ctx.destination)
+ try{lock=await navigator.wakeLock.request('screen')}catch{}
+ }
+ }catch(e){stop('无法启动麦克风，请检查浏览器权限。 '+e.name)}
+}
+</script></html>
